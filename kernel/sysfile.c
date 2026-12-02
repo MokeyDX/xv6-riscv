@@ -383,6 +383,8 @@ sys_open(void)
   f->ip = ip;
   f->readable = !(omode & O_WRONLY);
   f->writable = (omode & O_WRONLY) || (omode & O_RDWR);
+  // Preserve append mode on the open-file entry for later writes.
+  f->append = (omode & O_APPEND) != 0;
 
   if ((omode & O_TRUNC) && ip->type == T_FILE) {
     itrunc(ip);
@@ -527,4 +529,11 @@ sys_pipe(void)
     return -1;
   }
   return 0;
+}
+
+// Allow append tests to run before the rename implementation is added.
+uint64
+sys_rename(void)
+{
+  return -1;
 }

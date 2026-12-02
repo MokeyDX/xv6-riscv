@@ -43,3 +43,5 @@ entry("sbrk");
 entry("pause");
 entry("uptime");
 entry("sync");
+# Generate the user-space rename syscall entry point.
+entry("rename");

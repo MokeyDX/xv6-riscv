@@ -21,3 +21,5 @@
 #define SYS_mkdir  20
 #define SYS_close  21
 #define SYS_sync   22
+// Identify rename in the syscall dispatcher.
+#define SYS_rename 23
