@@ -531,9 +531,269 @@ sys_pipe(void)
   return 0;
 }
 
-// Allow append tests to run before the rename implementation is added.
+// Serialize renames while checking and changing directory ancestry.
+static struct sleeplock renamelock;
+
+void
+renameinit(void)
+{
+  initsleeplock(&renamelock, "rename");
+}
+
+// Return 1 when ancestor is dir or one of its parents, 0 when it is not,
+// and -1 when the path to the root is invalid.
+static int
+rename_isancestor(struct inode *ancestor, struct inode *dir)
+{
+  struct inode *cur = idup(dir);
+  struct inode *parent;
+
+  for (int depth = 0; depth < FSSIZE; depth++) {
+    ilock(cur);
+    if (cur->type != T_DIR || cur->nlink == 0) {
+      iunlockput(cur);
+      return -1;
+    }
+    if (cur->dev == ancestor->dev && cur->inum == ancestor->inum) {
+      iunlockput(cur);
+      return 1;
+    }
+    if (cur->dev == ROOTDEV && cur->inum == ROOTINO) {
+      iunlockput(cur);
+      return 0;
+    }
+    parent = dirlookup(cur, "..", 0);
+    iunlockput(cur);
+    if (parent == 0)
+      return -1;
+    cur = parent;
+  }
+
+  // Bound the walk so a damaged directory cycle cannot loop forever.
+  iput(cur);
+  return -1;
+}
+
 uint64
 sys_rename(void)
 {
-  return -1;
+  char old[MAXPATH], new[MAXPATH];
+  char oname[DIRSIZ], nname[DIRSIZ];
+  struct inode *odp = 0, *ndp = 0, *ip = 0, *tp = 0;
+  struct inode *first = 0, *second = 0, *found;
+  struct dirent de, dotdot;
+  uint ooff = 0, noff = 0;
+  int result = -1, relation, source_dir, target_dir;
+  int old_delta, new_delta;
+  int parents_locked = 0, source_locked = 0, target_locked = 0;
+
+  // Reject invalid user strings before starting a filesystem transaction.
+  if (argstr(0, old, MAXPATH) < 0 || argstr(1, new, MAXPATH) < 0)
+    return -1;
+
+  begin_op();
+  acquiresleep(&renamelock);
+
+  // Resolve both parents before holding multiple inode locks.
+  odp = nameiparent(old, oname);
+  ndp = nameiparent(new, nname);
+  if (odp == 0 || ndp == 0)
+    goto done;
+  if (odp->dev != ndp->dev ||
+      namecmp(oname, ".") == 0 || namecmp(oname, "..") == 0 ||
+      namecmp(nname, ".") == 0 || namecmp(nname, "..") == 0)
+    goto done;
+
+  // Lock ancestor parents first; order unrelated parents by inode number.
+  if (odp == ndp) {
+    first = odp;
+  } else {
+    relation = rename_isancestor(odp, ndp);
+    if (relation < 0)
+      goto done;
+    if (relation == 1) {
+      first = odp;
+      second = ndp;
+    } else {
+      relation = rename_isancestor(ndp, odp);
+      if (relation < 0)
+        goto done;
+      if (relation == 1) {
+        first = ndp;
+        second = odp;
+      } else if (odp->inum < ndp->inum) {
+        first = odp;
+        second = ndp;
+      } else {
+        first = ndp;
+        second = odp;
+      }
+    }
+  }
+
+  // Hold preliminary references while checking for ancestor moves.
+  ilock(odp);
+  if (odp->nlink == 0) {
+    iunlock(odp);
+    goto done;
+  }
+  ip = dirlookup(odp, oname, 0);
+  iunlock(odp);
+  if (ip == 0)
+    goto done;
+
+  ilock(ndp);
+  if (ndp->nlink == 0) {
+    iunlock(ndp);
+    goto done;
+  }
+  tp = dirlookup(ndp, nname, 0);
+  iunlock(ndp);
+
+  ilock(ip);
+  source_dir = ip->type == T_DIR;
+  iunlock(ip);
+  if (source_dir && rename_isancestor(ip, ndp) != 0)
+    goto done;
+  if (tp != 0) {
+    ilock(tp);
+    target_dir = tp->type == T_DIR;
+    iunlock(tp);
+    if (target_dir && rename_isancestor(tp, odp) != 0)
+      goto done;
+  }
+
+  // Recheck both names after acquiring the parent locks in safe order.
+  ilock(first);
+  if (second != 0)
+    ilock(second);
+  parents_locked = 1;
+  if (odp->nlink == 0 || ndp->nlink == 0)
+    goto done;
+
+  found = dirlookup(odp, oname, &ooff);
+  if (found != ip) {
+    if (found != 0)
+      iput(found);
+    goto done;
+  }
+  iput(found);
+
+  found = dirlookup(ndp, nname, &noff);
+  if (found != tp) {
+    if (found != 0)
+      iput(found);
+    goto done;
+  }
+  if (found != 0)
+    iput(found);
+
+  // Two names for the same inode are a successful no-op.
+  if (ip == tp) {
+    result = 0;
+    goto done;
+  }
+
+  // Parent locks protect entries while child metadata is checked.
+  ilock(ip);
+  source_locked = 1;
+  if (tp != 0) {
+    ilock(tp);
+    target_locked = 1;
+  }
+  if (ip->nlink < 1 ||
+      (ip->type != T_FILE && ip->type != T_DEVICE && ip->type != T_DIR) ||
+      (tp != 0 && (tp->nlink < 1 ||
+                   (tp->type != T_FILE && tp->type != T_DEVICE &&
+                    tp->type != T_DIR))))
+    goto done;
+
+  source_dir = ip->type == T_DIR;
+  target_dir = tp != 0 && tp->type == T_DIR;
+  if (tp != 0 && source_dir != target_dir)
+    goto done;
+  if (target_dir && (tp->nlink != 1 || !isdirempty(tp)))
+    goto done;
+
+  // Check the parent link-count changes before modifying any entry.
+  old_delta = source_dir && odp != ndp ? -1 : 0;
+  new_delta = source_dir && odp != ndp ? 1 : 0;
+  if (target_dir)
+    new_delta--;
+  if ((old_delta < 0 && odp->nlink < 2) ||
+      (new_delta < 0 && ndp->nlink < 2) ||
+      (new_delta > 0 && ndp->nlink >= NLINK_MAX))
+    goto done;
+
+  // Validate the moved directory's current parent pointer.
+  if (source_dir && odp != ndp) {
+    if (readi(ip, 0, (uint64)&dotdot, sizeof(dotdot), sizeof(dotdot)) !=
+        sizeof(dotdot) ||
+        namecmp(dotdot.name, "..") != 0 ||
+        dotdot.inum != odp->inum)
+      goto done;
+  }
+
+  // Add first so an allocation failure leaves the old name intact.
+  if (tp == 0) {
+    if (dirlink(ndp, nname, ip->inum) < 0)
+      goto done;
+  } else {
+    // Reuse the destination slot when replacing an existing inode.
+    if (readi(ndp, 0, (uint64)&de, noff, sizeof(de)) != sizeof(de))
+      goto done;
+    de.inum = ip->inum;
+    if (writei(ndp, 0, (uint64)&de, noff, sizeof(de)) != sizeof(de))
+      panic("rename: target dirent");
+  }
+
+  // Move a directory's ".." entry within the same transaction.
+  if (source_dir && odp != ndp) {
+    dotdot.inum = ndp->inum;
+    if (writei(ip, 0, (uint64)&dotdot, sizeof(dotdot), sizeof(dotdot)) !=
+        sizeof(dotdot))
+      panic("rename: dotdot");
+  }
+
+  // Remove the old name without changing the moved inode's link count.
+  memset(&de, 0, sizeof(de));
+  if (writei(odp, 0, (uint64)&de, ooff, sizeof(de)) != sizeof(de))
+    panic("rename: source dirent");
+
+  if (tp != 0) {
+    tp->nlink--;
+    iupdate(tp);
+  }
+  if (old_delta != 0) {
+    odp->nlink += old_delta;
+    iupdate(odp);
+  }
+  if (new_delta != 0) {
+    ndp->nlink += new_delta;
+    iupdate(ndp);
+  }
+  result = 0;
+
+done:
+  // Release locks before references; iput may free a replaced inode.
+  if (target_locked)
+    iunlock(tp);
+  if (source_locked)
+    iunlock(ip);
+  if (parents_locked) {
+    if (second != 0)
+      iunlock(second);
+    iunlock(first);
+  }
+  if (tp != 0)
+    iput(tp);
+  if (ip != 0)
+    iput(ip);
+  if (ndp != 0)
+    iput(ndp);
+  if (odp != 0)
+    iput(odp);
+  end_op();
+  releasesleep(&renamelock);
+  return result;
 }
