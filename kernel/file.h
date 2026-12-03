@@ -19,7 +19,7 @@ struct inode {
   uint dev;              // Device number
   uint inum;             // Inode number
   int ref;               // Reference count
-  struct sleeplock lock; // protects everything below here
+  struct sleeplock lock; // protects valid and on-disk inode fields
   // Serializes complete write calls before they reserve log space.
   struct sleeplock writelock;
   int valid;             // inode has been read from disk?
