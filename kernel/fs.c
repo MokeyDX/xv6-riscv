@@ -188,6 +188,8 @@ iinit()
   initlock(&itable.lock, "itable");
   for (i = 0; i < NINODE; i++) {
     initsleeplock(&itable.inode[i].lock, "inode");
+    // Give each cached inode a lock for complete write calls.
+    initsleeplock(&itable.inode[i].writelock, "inodewrite");
   }
 }
 

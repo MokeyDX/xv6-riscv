@@ -152,6 +152,8 @@ filewrite(struct file *f, uint64 addr, int n)
     // and 2 blocks of slop for non-aligned writes.
     int max = ((MAXOPBLOCKS - 1 - 1 - 2) / 2) * BSIZE;
     int i = 0;
+    // Keep all chunks of one write together, including gaps between transactions.
+    acquiresleep(&f->ip->writelock);
     while (i < n) {
       int n1 = n - i;
       if (n1 > max)
@@ -173,6 +175,8 @@ filewrite(struct file *f, uint64 addr, int n)
       }
       i += r;
     }
+    // Release the call-wide lock after every chunk or an early write error.
+    releasesleep(&f->ip->writelock);
     ret = (i == n ? n : -1);
   } else {
     panic("filewrite");
